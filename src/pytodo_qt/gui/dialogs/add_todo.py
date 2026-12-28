@@ -76,12 +76,9 @@ class AddTodoDialog(QDialog):
         # when its entry here changes, so one set by hand is left alone
         # until the line says something new about it.
         self._parsed_values: dict[str, Any] = {}
-        # True once the due date has been changed in the Advanced
-        # section itself. Such a date gives way only to a date written
-        # in the line, not to one inferred from a time or to none. It
-        # is read only while Advanced is open, and opening it starts
-        # with every field set from the line, which clears it.
-        self._due_date_set_by_hand = False
+        # A clock refresh may move each due field until it is edited
+        # in Advanced. Reopening Advanced takes all fields from the line.
+        self._edited_due_fields: set[str] = set()
         self._columns: list[str] = list(columns) if columns else []
         self._selected_column: str | None = selected_column
         # When the dialog is launched by clicking an empty calendar cell,
@@ -221,7 +218,7 @@ class AddTodoDialog(QDialog):
         self.due_date_edit.setDate(QDate.currentDate())
         self.due_date_edit.setEnabled(False)
         self.due_date_edit.setAccessibleName(self.tr("Due date"))
-        self.due_date_edit.dateChanged.connect(self._on_due_date_edited)
+        self.due_date_edit.dateChanged.connect(lambda: self._on_due_edited("due_date"))
         due_date_layout.addWidget(self.due_date_checkbox)
         due_date_layout.addWidget(self.due_date_edit, 1)
         sched_form.addRow(self.tr("Due Date:"), due_date_layout)
@@ -233,6 +230,7 @@ class AddTodoDialog(QDialog):
         self.due_time_edit = TimeComboBox()
         self.due_time_edit.setEnabled(False)
         self.due_time_edit.default_to_next_hour()
+        self.due_time_edit.currentTextChanged.connect(lambda: self._on_due_edited("due_time"))
         self.due_time_edit.setAccessibleName(self.tr("Due time start"))
         due_time_layout.addWidget(self.due_time_checkbox)
         due_time_layout.addWidget(self.due_time_edit, 1)
@@ -250,6 +248,9 @@ class AddTodoDialog(QDialog):
         self.due_time_end_edit = TimeComboBox()
         self.due_time_end_edit.setEnabled(False)
         self.due_time_end_edit.default_to_next_hour()
+        self.due_time_end_edit.currentTextChanged.connect(
+            lambda: self._on_due_edited("due_time_end")
+        )
         self.due_time_end_edit.setAccessibleName(self.tr("Due time end"))
         due_time_end_layout.addWidget(self.due_time_end_checkbox)
         due_time_end_layout.addWidget(self.due_time_end_edit, 1)
@@ -605,19 +606,30 @@ class AddTodoDialog(QDialog):
         advance_reminder = (0, "none")
         if result.remind_before_days:
             advance_reminder = (result.remind_before_days, result.reminder_cadence)
+
+        # Keep the words as well as the value. "Tomorrow" and "in 10
+        # minutes" can give different answers on the next clock tick.
+        def words(kind: EntityKind) -> tuple[str, ...]:
+            return tuple(s.text for s in result.spans if s.kind == kind)
+
+        date_words = words(EntityKind.DATE)
+        time_words = words(EntityKind.TIME) or words(EntityKind.TIME_BLOCK)
+        # A repeat can supply the day ("weekly") or hour ("every morning").
+        # A relative time can also supply the day without a separate date.
+        if not date_words and result.due_date is not None and not result.due_date_inferred:
+            date_words = words(EntityKind.RECURRENCE) or time_words
+        if not time_words and result.due_time is not None:
+            time_words = words(EntityKind.RECURRENCE)
+        end = result.due_time_end if result.due_time is not None else None
+
         return {
             "reminder": result.reminder,
             "priority": result.priority,
-            # Typing the cell's own date or hour after a hand edit
-            # still counts as a change from the inherited value.
-            "due_date": (
-                self._date_for(result),
-                any(s.kind == EntityKind.DATE for s in result.spans),
-            ),
+            "due_date": (self._date_for(result), date_words),
             "advance_reminder": advance_reminder,
-            "due_time": (self._time_for(result), result.due_time is not None),
+            "due_time": (self._time_for(result), time_words),
             # Only meaningful alongside a due time.
-            "due_time_end": result.due_time_end if result.due_time is not None else None,
+            "due_time_end": (end, time_words if end is not None else ()),
             "tags": tuple(result.tags),
             "subtasks": tuple(result.subtask_reminders),
             "pomodoros": result.pomodoro_estimate or 0,
@@ -647,11 +659,17 @@ class AddTodoDialog(QDialog):
                 for name, value in values.items()
                 if name not in self._parsed_values or self._parsed_values[name] != value
             }
-            # A date set by hand is replaced by a date written in the
-            # line, not by one the parser inferred from a time, and not
-            # by the line ceasing to imply one.
-            written = result.due_date is not None and not result.due_date_inferred
-            if self._due_date_set_by_hand and not written:
+
+            # Only new words can take back a hand edit. Other fields
+            # still follow the clock, even on the same line.
+            for name in self._edited_due_fields & changed:
+                previous = self._parsed_values.get(name)
+                if previous is not None and previous[1] == values[name][1]:
+                    changed.discard(name)
+            # A date set by hand never gives way to an inferred or absent date.
+            if "due_date" in self._edited_due_fields and (
+                result.due_date is None or result.due_date_inferred
+            ):
                 changed.discard("due_date")
         self._parsed_values = values
 
@@ -660,8 +678,7 @@ class AddTodoDialog(QDialog):
             self._apply_parsed_fields(values, changed)
         finally:
             self._syncing = False
-        if "due_date" in changed:
-            self._due_date_set_by_hand = False
+        self._edited_due_fields.difference_update(changed)
         self._update_due_date_supplied()
 
     def _apply_parsed_fields(self, values: dict[str, Any], changed: set[str]) -> None:
@@ -696,7 +713,7 @@ class AddTodoDialog(QDialog):
                 self.due_time_checkbox.setChecked(False)
 
         if "due_time_end" in changed:
-            due_time_end: time | None = values["due_time_end"]
+            due_time_end, _ = values["due_time_end"]
             if due_time_end is not None:
                 self.due_time_end_checkbox.setChecked(True)
                 self.due_time_end_edit.set_time(due_time_end)
@@ -774,10 +791,10 @@ class AddTodoDialog(QDialog):
             or (self._advanced_shown and self.due_date_checkbox.isChecked())
         )
 
-    def _on_due_date_edited(self) -> None:
-        """Note a due date changed in the Advanced section itself."""
+    def _on_due_edited(self, name: str) -> None:
+        """Note a date or time changed in the Advanced section itself."""
         if not self._syncing:
-            self._due_date_set_by_hand = True
+            self._edited_due_fields.add(name)
 
     def _on_due_date_toggled(self, state: int) -> None:
         """Handle due date checkbox toggle."""
@@ -787,7 +804,7 @@ class AddTodoDialog(QDialog):
         self.advance_reminder_editor.setEnabled(enabled)
         self._advance_reminder_label.setEnabled(enabled)
         if not self._syncing:
-            self._due_date_set_by_hand = True
+            self._on_due_edited("due_date")
             self._update_due_date_supplied()
         # Recurrence is always available — auto-sets today if no date
         if not enabled:
@@ -797,6 +814,7 @@ class AddTodoDialog(QDialog):
 
     def _on_due_time_toggled(self, state: int) -> None:
         """Handle due time checkbox toggle."""
+        self._on_due_edited("due_time")
         enabled = state == Qt.CheckState.Checked.value
         self.due_time_edit.setEnabled(enabled)
         # End time pairs with due time — without a start, end has no meaning.
@@ -806,6 +824,7 @@ class AddTodoDialog(QDialog):
 
     def _on_due_time_end_toggled(self, state: int) -> None:
         """Handle due time end checkbox toggle."""
+        self._on_due_edited("due_time_end")
         self.due_time_end_edit.setEnabled(state == Qt.CheckState.Checked.value)
 
     def _on_event_date_toggled(self, state: int) -> None:
